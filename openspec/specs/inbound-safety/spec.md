@@ -52,7 +52,7 @@ All senders together SHALL push at most 30 broadcasts and 30 direct messages int
 - **THEN** B's session receives a push of the `handoff`
 
 ### Requirement: Pending caps
-A recipient SHALL hold at most 20 pending messages from one sender and 200 in total. `online` messages SHALL NOT count toward the caps. The daemon SHALL refuse a direct message that would pass a cap and SHALL tell the sender why. A broadcast SHALL skip each recipient whose cap it would pass, reach the others, and tell the sender which recipients it skipped. The check and the store of a message SHALL be atomic.
+A recipient SHALL hold at most 20 pending messages from one sender and 200 in total. The daemon SHALL refuse a direct message that would pass a cap and SHALL tell the sender why. A broadcast SHALL skip each recipient whose cap it would pass, reach the others, and tell the sender which recipients it skipped. The check and the store of a message SHALL be atomic.
 
 #### Scenario: Sender queue full
 - **WHEN** B has 20 pending messages from A and A sends B another one
