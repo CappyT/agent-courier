@@ -21,11 +21,8 @@ const (
 	// Retention is how long a message stays, and how long an agent stays
 	// known after its last registration or Touch.
 	Retention = 30 * 24 * time.Hour
-	// OnlineEvery is the shortest time between two online messages of one
-	// agent on one topic.
-	OnlineEvery = time.Hour
 	// MaxPendingFromSender and MaxPendingTotal cap what waits for one
-	// recipient. Online messages do not count.
+	// recipient.
 	MaxPendingFromSender = 20
 	MaxPendingTotal      = 200
 )
@@ -84,7 +81,6 @@ CREATE TABLE IF NOT EXISTS agents (
 	topic      TEXT NOT NULL,
 	name       TEXT NOT NULL,
 	registered INTEGER NOT NULL,
-	online     INTEGER NOT NULL,
 	PRIMARY KEY (topic, name)
 ) STRICT, WITHOUT ROWID;
 `
@@ -100,13 +96,11 @@ type Store struct {
 	now func() time.Time
 }
 
-// Agent is an agent known on a topic. Online is the time of its last online
-// message there, zero when it had none.
+// Agent is an agent known on a topic.
 type Agent struct {
 	Topic      string
 	Name       string
 	Registered time.Time
-	Online     time.Time
 }
 
 // Pending is a message that waits for the acknowledgement of an agent.
@@ -190,23 +184,39 @@ func dropTeamTables(db *sql.DB) error {
 	return err
 }
 
-// upgrade adds what a courier.db of an earlier release lacks: the column
-// origin of messages.
+// upgrade adds what a courier.db of an earlier release lacks, the column
+// origin of messages, and removes what this release dropped: the online
+// messages and the column online of agents. The delete runs at every open,
+// because a store can come back from a daemon of an earlier release.
 func upgrade(db *sql.DB) error {
-	return addColumn(db, "messages", "origin", `TEXT NOT NULL DEFAULT ''`)
+	if err := addColumn(db, "messages", "origin", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM messages WHERE kind = 'online'`); err != nil {
+		return err
+	}
+	has, err := hasColumn(db, "agents", "online")
+	if err != nil || !has {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE agents DROP COLUMN online`)
+	return err
+}
+
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+	return n > 0, err
 }
 
 // addColumn adds a column that a courier.db of an earlier release lacks.
 // CREATE TABLE IF NOT EXISTS does not add it to a table that exists.
 func addColumn(db *sql.DB, table, column, decl string) error {
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+	has, err := hasColumn(db, table, column)
+	if err != nil || has {
 		return err
 	}
-	if n > 0 {
-		return nil
-	}
-	_, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
 	return err
 }
 
@@ -226,64 +236,41 @@ func fromMillis(ms int64) time.Time {
 	return time.UnixMilli(ms).UTC()
 }
 
-// Register records that agent registered on topic now. When the last online
-// of agent on topic is OnlineEvery or more ago, it also stores an online
-// message in the same transaction and returns it; else it returns nil.
-func (s *Store) Register(ctx context.Context, topic, agent string) (*Sent, error) {
-	sent, err := s.RegisterTopics(ctx, agent, []string{topic})
-	if err != nil || len(sent) == 0 {
-		return nil, err
-	}
-	return &sent[0], nil
+// Register records that agent registered on topic now.
+func (s *Store) Register(ctx context.Context, topic, agent string) error {
+	return s.RegisterTopics(ctx, agent, []string{topic})
 }
 
 // RegisterTopics registers agent on each topic as Register does, in one
-// transaction: on an error no topic is registered and no online is stored.
-// It returns the online messages it stored.
-func (s *Store) RegisterTopics(ctx context.Context, agent string, topics []string) ([]Sent, error) {
+// transaction: on an error no topic is registered. It stores no message:
+// Agents and the live sessions of the daemon are the presence.
+func (s *Store) RegisterTopics(ctx context.Context, agent string, topics []string) error {
 	if err := message.CheckAgent(agent); err != nil {
-		return nil, err
+		return err
 	}
 	for _, topic := range topics {
 		if err := message.CheckTopic(topic); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	now := s.now().UTC().Truncate(time.Millisecond)
+	now := s.now().UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
-	var sent []Sent
 	for _, topic := range topics {
-		var last int64
-		err = tx.QueryRowContext(ctx, `SELECT online FROM agents WHERE topic = ? AND name = ?`, topic, agent).Scan(&last)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		due := now.UnixMilli()-last >= OnlineEvery.Milliseconds()
-		if due {
-			last = now.UnixMilli()
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO agents (topic, name, registered, online) VALUES (?, ?, ?, ?)
-		ON CONFLICT (topic, name) DO UPDATE SET registered = excluded.registered, online = excluded.online`,
-			topic, agent, now.UnixMilli(), last); err != nil {
-			return nil, err
-		}
-		if due {
-			got, err := s.send(ctx, tx, message.Message{ID: message.NewID(now), Sender: agent, Created: now,
-				Fields: message.Fields{Topic: topic, Kind: message.KindOnline, Summary: agent + " is online on " + topic}}, false)
-			if err != nil {
-				return nil, err
-			}
-			sent = append(sent, got)
+		if _, err := tx.ExecContext(ctx, upsertAgent, topic, agent, now); err != nil {
+			return err
 		}
 	}
-	return sent, tx.Commit()
+	return tx.Commit()
 }
 
-// Touch keeps agent known on topic from now on, without an online message.
+const upsertAgent = `INSERT INTO agents (topic, name, registered) VALUES (?, ?, ?)
+	ON CONFLICT (topic, name) DO UPDATE SET registered = excluded.registered`
+
+// Touch keeps agent known on topic from now on.
 // The daemon calls it for each live session every hour and when a session
 // ends, so retention counts from the end of the last session.
 func (s *Store) Touch(ctx context.Context, topic, agent string) error {
@@ -293,14 +280,13 @@ func (s *Store) Touch(ctx context.Context, topic, agent string) error {
 	if err := message.CheckAgent(agent); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO agents (topic, name, registered, online) VALUES (?, ?, ?, 0)
-		ON CONFLICT (topic, name) DO UPDATE SET registered = excluded.registered`, topic, agent, s.now().UnixMilli())
+	_, err := s.db.ExecContext(ctx, upsertAgent, topic, agent, s.now().UnixMilli())
 	return err
 }
 
 // Agents lists the agents known on topic, by name.
 func (s *Store) Agents(ctx context.Context, topic string) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, registered, online FROM agents
+	rows, err := s.db.QueryContext(ctx, `SELECT name, registered FROM agents
 		WHERE topic = ? AND registered >= ? ORDER BY name`, topic, s.cutoff())
 	if err != nil {
 		return nil, err
@@ -309,11 +295,11 @@ func (s *Store) Agents(ctx context.Context, topic string) ([]Agent, error) {
 	var out []Agent
 	for rows.Next() {
 		a := Agent{Topic: topic}
-		var registered, online int64
-		if err := rows.Scan(&a.Name, &registered, &online); err != nil {
+		var registered int64
+		if err := rows.Scan(&a.Name, &registered); err != nil {
 			return nil, err
 		}
-		a.Registered, a.Online = fromMillis(registered), fromMillis(online)
+		a.Registered = fromMillis(registered)
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -384,21 +370,19 @@ func (s *Store) send(ctx context.Context, tx *sql.Tx, m message.Message, remoteT
 	}
 	sent := Sent{Message: m}
 	for _, r := range candidates {
-		if m.Kind != message.KindOnline {
-			var total, fromSender int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE m.origin = ?1 AND (?1 <> '' OR m.sender = ?2))
-				FROM deliveries d JOIN messages m ON m.id = d.message_id
-				WHERE d.agent = ?3 AND d.acked IS NULL AND m.kind <> ?4 AND m.created >= ?5`,
-				m.Origin, m.Sender, r, message.KindOnline, cutoff).Scan(&total, &fromSender); err != nil {
-				return Sent{}, err
+		var total, fromSender int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE m.origin = ?1 AND (?1 <> '' OR m.sender = ?2))
+			FROM deliveries d JOIN messages m ON m.id = d.message_id
+			WHERE d.agent = ?3 AND d.acked IS NULL AND m.created >= ?4`,
+			m.Origin, m.Sender, r, cutoff).Scan(&total, &fromSender); err != nil {
+			return Sent{}, err
+		}
+		if total >= MaxPendingTotal || fromSender >= MaxPendingFromSender {
+			if m.To != "" {
+				return Sent{}, &QueueFullError{Recipient: r, Sender: m.Sender, Total: total >= MaxPendingTotal}
 			}
-			if total >= MaxPendingTotal || fromSender >= MaxPendingFromSender {
-				if m.To != "" {
-					return Sent{}, &QueueFullError{Recipient: r, Sender: m.Sender, Total: total >= MaxPendingTotal}
-				}
-				sent.Skipped = append(sent.Skipped, r)
-				continue
-			}
+			sent.Skipped = append(sent.Skipped, r)
+			continue
 		}
 		sent.Recipients = append(sent.Recipients, r)
 	}
@@ -408,13 +392,6 @@ func (s *Store) send(ctx context.Context, tx *sql.Tx, m message.Message, remoteT
 		return Sent{}, err
 	}
 	for _, r := range sent.Recipients {
-		if m.Kind == message.KindOnline {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM deliveries WHERE agent = ? AND acked IS NULL AND message_id IN
-				(SELECT id FROM messages WHERE topic = ? AND sender = ? AND kind = ?)`,
-				r, m.Topic, m.Sender, message.KindOnline); err != nil {
-				return Sent{}, err
-			}
-		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO deliveries (message_id, agent) VALUES (?, ?)`, m.ID.String(), r); err != nil {
 			return Sent{}, err
 		}

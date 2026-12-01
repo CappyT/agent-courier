@@ -129,17 +129,6 @@ func (p *peer) noDeliver() {
 	}
 }
 
-// onlines reads one deliver per sender and checks it is the online of
-// that sender.
-func (p *peer) onlines(senders ...string) {
-	p.t.Helper()
-	for _, s := range senders {
-		if got := p.deliver(); got.Attrs["kind"] != "online" || got.Attrs["sender"] != s {
-			p.t.Fatalf("%s: deliver %v, want the online of %s", p.name, got.Attrs, s)
-		}
-	}
-}
-
 func (p *peer) leave() {
 	p.t.Helper()
 	p.conn.Close()
@@ -261,7 +250,6 @@ func TestSendParams(t *testing.T) {
 	a := d.join(t, "a", "t1")
 	b := d.join(t, "b", "t1")
 	d.join(t, "c", "t2")
-	a.onlines("b")
 	note := func(extra map[string]any) map[string]any {
 		f := map[string]any{"topic": "t1", "kind": "note", "summary": "hello"}
 		maps.Copy(f, extra)
@@ -276,7 +264,7 @@ func TestSendParams(t *testing.T) {
 		{"not an object", []int{1}, codeInvalidParams, "JSON object"},
 		{"no params", nil, codeInvalidParams, "topic"},
 		{"unknown member", note(map[string]any{"x": 1}), codeInvalidParams, "only the fields"},
-		{"agent sends online", note(map[string]any{"kind": "online"}), codeInvalidParams, "online comes only from the daemon"},
+		{"agent sends online", note(map[string]any{"kind": "online"}), codeInvalidParams, "kind must be one of"},
 		{"agent sends budget", note(map[string]any{"kind": "budget"}), codeInvalidParams, "kind must be one of"},
 		{"summary too long", note(map[string]any{"summary": strings.Repeat("x", 1001)}), codeInvalidParams, "the limit is 1000"},
 		{"non-https link", note(map[string]any{"link": "file:///etc/passwd"}), codeInvalidParams, "https"},
@@ -341,7 +329,6 @@ func TestSendParams(t *testing.T) {
 		if got := b.deliver(); got.Attrs["kind"] != "budget" || got.Attrs["sender"] != "a" {
 			t.Fatalf("deliver %v, want the budget notice of a", got.Attrs)
 		}
-		b.onlines("e")
 		b.noDeliver()
 	})
 }
@@ -351,8 +338,6 @@ func TestDeliveryScope(t *testing.T) {
 	a := d.join(t, "a", "t1")
 	b := d.join(t, "b", "t1")
 	c := d.join(t, "c", "t1", "t2")
-	a.onlines("b", "c")
-	b.onlines("c")
 	for _, p := range []*peer{a, b, c} {
 		p.t = t
 	}
@@ -412,7 +397,6 @@ func TestOfflineDelivery(t *testing.T) {
 
 func TestPendingAndAck(t *testing.T) {
 	d := startDaemon(t)
-	// c and a register first, so b holds no online.
 	c := d.join(t, "c", "t1")
 	a := d.join(t, "a", "t1")
 	b := d.join(t, "b", "t1")
@@ -509,10 +493,10 @@ func TestPushAtMostOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := st.RegisterTopics(ctx, "a", []string{"t1"}); err != nil {
+	if err := st.RegisterTopics(ctx, "a", []string{"t1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RegisterTopics(ctx, "b", []string{"t1"}); err != nil {
+	if err := st.RegisterTopics(ctx, "b", []string{"t1"}); err != nil {
 		t.Fatal(err)
 	}
 	var ms []message.Message
@@ -572,17 +556,23 @@ func (c *blockConn) Write([]byte) (int, error) {
 // A recipient that does not read never stalls the sender: push only queues,
 // and a full queue leaves the message pending.
 func TestPushDoesNotBlock(t *testing.T) {
-	srv := New(nil, testLogger(t))
+	clock := &fakeClock{t: budgetT0}
+	srv := New(openStore(t, clock.now), testLogger(t))
 	conn := &blockConn{closed: make(chan struct{})}
 	ss := &session{id: "s1", conn: conn, out: newOutbox("b")}
 	ss.out.behind = false
 	srv.wg.Go(func() { srv.drain(context.Background(), ss, ss.out) })
 	start := time.Now()
-	now := time.Now()
-	// Onlines pass no budget, so they can fill the queue.
+	// Each window of the broadcast budget has room for its limit, so the
+	// clock moves one window per limit and no push is held.
 	for i := range 2 * pushQueue {
+		now := budgetT0.Add(time.Duration(i/broadcastBudget.limit) * broadcastBudget.window)
+		clock.set(now)
 		srv.push(ss, ss.out, message.Message{ID: message.NewID(now), Sender: "a" + strconv.Itoa(i), Created: now,
-			Fields: message.Fields{Topic: "t1", Kind: message.KindOnline, Summary: "online"}})
+			Fields: message.Fields{Topic: "t1", Kind: message.KindNote, Summary: "note"}})
+	}
+	if n := len(ss.out.held); n != 0 || !ss.out.behind {
+		t.Errorf("%d pushes held, behind %v: want the queue full and no held push", n, ss.out.behind)
 	}
 	if el := time.Since(start); el > time.Second {
 		t.Errorf("%d pushes took %v", 2*pushQueue, el)
@@ -657,46 +647,59 @@ func TestPersistenceAcrossRestarts(t *testing.T) {
 func TestPresence(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
 
-	t.Run("agent comes online", func(t *testing.T) {
+	// live reports whether agents on p lists b on t1, and whether it is live.
+	live := func(p *peer) (listed, live bool) {
+		p.t.Helper()
+		r := p.rpc("agents", nil)
+		if r.Error != nil {
+			p.t.Fatal(r.Error)
+		}
+		var res agentsResult
+		if err := json.Unmarshal(r.Result, &res, json.RejectUnknownMembers(true)); err != nil {
+			p.t.Fatal(err)
+		}
+		i := slices.IndexFunc(res.Agents, func(e agentEntry) bool { return e.Topic == "t1" && e.Name == "b" })
+		return i >= 0, i >= 0 && res.Agents[i].Live
+	}
+	// quiet checks that a got no push and holds no message.
+	quiet := func(t *testing.T, d *testDaemon, a *peer) {
+		t.Helper()
+		a.noDeliver()
+		if n := pendingCount(t, d.store, "a"); n != 0 {
+			t.Errorf("a holds %d messages, want none", n)
+		}
+	}
+
+	t.Run("agent comes online and its session ends", func(t *testing.T) {
 		d := startDaemon(t)
 		a := d.join(t, "a", "t1")
-		d.join(t, "b", "t1", "t2")
-		got := a.deliver()
-		if got.Attrs["kind"] != "online" || got.Attrs["sender"] != "b" || got.Attrs["to"] != message.Everyone || got.Attrs["topic"] != "t1" {
-			t.Fatalf("deliver attrs %v, want an online from b to everyone on t1", got.Attrs)
+		b := d.join(t, "b", "t1", "t2")
+		quiet(t, d, a)
+		if listed, isLive := live(a); !listed || !isLive {
+			t.Errorf("agents lists b: %v, live: %v, want a live b", listed, isLive)
 		}
-		d.wantDeliver(t, got, "a", got.Attrs["id"])
-		a.noDeliver()
+		b.leave()
+		waitFor(t, "b not live", func() bool { _, isLive := live(a); return !isLive })
+		quiet(t, d, a)
+		if listed, _ := live(a); !listed {
+			t.Error("agents does not list b after its session ended")
+		}
 	})
 
 	t.Run("quick restart", func(t *testing.T) {
 		clock := &fakeClock{t: t0}
 		d := startDaemonWith(t, clock.now, nil)
 		a := d.join(t, "a", "t1")
-		b := d.join(t, "b", "t1")
-		a.deliver()
-		b.leave()
-		clock.set(t0.Add(10 * time.Minute))
-		d.join(t, "b", "t1")
-		a.noDeliver()
-	})
-
-	t.Run("online not acknowledged", func(t *testing.T) {
-		clock := &fakeClock{t: t0}
-		d := startDaemonWith(t, clock.now, nil)
-		d.join(t, "a", "t1").leave()
-		for h := range 25 {
-			clock.set(t0.Add(time.Duration(h) * time.Hour))
+		// No registration sends a message, whatever the time since the last.
+		for _, after := range []time.Duration{0, 10 * time.Minute, time.Hour, 25 * time.Hour} {
+			clock.set(t0.Add(after))
 			d.join(t, "b", "t1").leave()
 		}
-		if n := pendingCount(t, d.store, "a"); n != 1 {
-			t.Fatalf("a holds %d messages, want one online", n)
+		d.join(t, "b", "t1")
+		quiet(t, d, a)
+		if listed, isLive := live(a); !listed || !isLive {
+			t.Errorf("agents lists b: %v, live: %v, want a live b", listed, isLive)
 		}
-		a := d.join(t, "a", "t1")
-		if got := a.deliver(); got.Attrs["kind"] != "online" || got.Attrs["sender"] != "b" {
-			t.Errorf("deliver attrs %v, want the online of b", got.Attrs)
-		}
-		a.noDeliver()
 	})
 }
 
@@ -741,28 +744,26 @@ func TestAgents(t *testing.T) {
 	}
 }
 
-// More pending messages than the push queue holds reach a new session, each
-// once and within the push budgets: every online, the direct messages up to
-// the budgets, and one budget notice per sender. The replay after the full
-// queue pushes no held message and no second notice.
-func TestReplayBeyondQueue(t *testing.T) {
+// A full pending list reaches a new session within the push budgets, each
+// message once: the direct messages up to the budgets, and one budget
+// notice per budget passed. The replay pushes no held message and no second
+// notice.
+func TestReplayFullPending(t *testing.T) {
 	d := startDaemon(t)
 	ctx := context.Background()
-	const onlines = 300
-	// Each y shares only its own topic with b, so its online goes to b alone.
+	const senders = store.MaxPendingTotal / store.MaxPendingFromSender
 	var topics []string
-	for i := range onlines {
+	for i := range senders {
 		topics = append(topics, "u"+strconv.Itoa(i))
 	}
-	if _, err := d.store.RegisterTopics(ctx, "b", topics); err != nil {
+	if err := d.store.RegisterTopics(ctx, "b", topics); err != nil {
 		t.Fatal(err)
 	}
-	for i := range onlines {
-		if _, err := d.store.RegisterTopics(ctx, "y"+strconv.Itoa(i), topics[i:i+1]); err != nil {
+	for i := range senders {
+		if err := d.store.RegisterTopics(ctx, "y"+strconv.Itoa(i), topics[i:i+1]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	const senders = store.MaxPendingTotal / store.MaxPendingFromSender
 	for i := range senders {
 		for range store.MaxPendingFromSender {
 			now := d.store.Now()
@@ -772,17 +773,17 @@ func TestReplayBeyondQueue(t *testing.T) {
 			}
 		}
 	}
-	if n := pendingCount(t, d.store, "b"); n != onlines+store.MaxPendingTotal {
-		t.Fatalf("b holds %d messages, want %d", n, onlines+store.MaxPendingTotal)
+	if n := pendingCount(t, d.store, "b"); n != store.MaxPendingTotal {
+		t.Fatalf("b holds %d messages, want %d", n, store.MaxPendingTotal)
 	}
 	b := d.join(t, "b", "t1")
 	// y0 to y2 push 10 each and pass the sender budget, with a notice each;
 	// y3 passes the direct budget of the session, with the one notice of
 	// that budget.
-	want := map[string]int{"online": onlines, "note": directBudget.limit, "budget": 4}
+	want := map[string]int{"note": directBudget.limit, "budget": 4}
 	got := map[string]int{}
 	seen := map[string]bool{}
-	for range onlines + directBudget.limit + 4 {
+	for range directBudget.limit + 4 {
 		dl := b.deliver()
 		key := dl.Attrs["id"]
 		if dl.Attrs["kind"] == "budget" {
@@ -806,7 +807,6 @@ func TestFollowsKnownTopics(t *testing.T) {
 	d := startDaemon(t)
 	a := d.join(t, "a", "t1")
 	d.join(t, "b", "t1", "t2").leave()
-	a.onlines("b")
 	b := d.join(t, "b", "t2")
 	ask := a.send(map[string]any{"topic": "t1", "kind": "ask", "summary": "ok?", "to": "b"})
 	d.wantDeliver(t, b.deliver(), "b", ask.ID)
@@ -994,7 +994,6 @@ func TestMessageClock(t *testing.T) {
 	d := startDaemonWith(t, clock.now, nil)
 	a := d.join(t, "a", "t1")
 	b := d.join(t, "b", "t1")
-	a.onlines("b")
 	res := a.send(map[string]any{"topic": "t1", "kind": "note", "summary": "x", "to": "b"})
 	if m := d.stored(t, "b", res.ID); !m.Created.Equal(t0) {
 		t.Fatalf("created %v, want %v", m.Created, t0)

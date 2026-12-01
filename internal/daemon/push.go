@@ -44,10 +44,6 @@ type outbox struct {
 	noticed map[noticeKey]time.Time
 	// owed are the budget notices that found the queue full.
 	owed []owedNotice
-	// onlines are the times of the remote onlines pushed in the last
-	// window of remoteOnlineBudget, by senderKey: the peer id of the
-	// member.
-	onlines map[string][]time.Time
 }
 
 // budget caps the pushes into one session in a sliding window. A session
@@ -132,44 +128,7 @@ type deliverParams struct {
 
 func newOutbox(agent string) *outbox {
 	return &outbox{agent: agent, queue: make(chan delivery, pushQueue), done: make(chan struct{}),
-		queued: map[message.ID]struct{}{}, behind: true, noticed: map[noticeKey]time.Time{}, onlines: map[string][]time.Time{}}
-}
-
-// remoteOnlineBudget caps the onlines from one member's machine that one
-// session gets pushed. Onlines from another person's machine are outside the
-// same-user boundary of the local mode.
-var remoteOnlineBudget = budget{"30 onlines per member in one hour", 30, time.Hour, false}
-
-// offerOnline offers the push of the online m. A local online has no cap.
-// A remote one, with an origin, is held when its member used the budget of
-// the session at the time of clock: it stays pending, and a later replay
-// offers it again. The budget counts by senderKey, the peer id, so a member
-// cannot pass it under another label.
-func (out *outbox) offerOnline(m message.Message, clock func() time.Time) offerResult {
-	out.mu.Lock()
-	defer out.mu.Unlock()
-	if m.Origin == "" {
-		if !out.offerLocked(delivery{m.ID, deliverOf(m)}) {
-			return offerFull
-		}
-		return offerQueued
-	}
-	now := clock()
-	member := senderKey(m)
-	times := slices.DeleteFunc(out.onlines[member], func(at time.Time) bool { return now.Sub(at) >= remoteOnlineBudget.window })
-	if len(times) >= remoteOnlineBudget.limit {
-		out.onlines[member] = times
-		return offerHeld
-	}
-	if !out.offerLocked(delivery{m.ID, deliverOf(m)}) {
-		out.onlines[member] = times
-		return offerFull
-	}
-	out.onlines[member] = append(times, now)
-	maps.DeleteFunc(out.onlines, func(_ string, ts []time.Time) bool {
-		return len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= remoteOnlineBudget.window
-	})
-	return offerQueued
+		queued: map[message.ID]struct{}{}, behind: true, noticed: map[noticeKey]time.Time{}}
 }
 
 func (out *outbox) has(id message.ID) bool {
@@ -429,26 +388,16 @@ func (s *Server) push(ss *session, out *outbox, m message.Message) {
 	if out.has(m.ID) {
 		return
 	}
-	res := offerFull
-	if m.Kind == message.KindOnline {
-		if res = out.offerOnline(m, s.store.Now); res == offerHeld {
-			// The sender is another member's text: only the cap is logged.
-			s.log.Debug("remote online over the cap, it stays pending", "session", ss.id, "agent", out.agent,
-				"id", m.ID, "cap", remoteOnlineBudget.text)
-			return
+	res, b := out.offerBudgeted(m, s.store.Now())
+	if res == offerHeld {
+		why := "a held message of the same sender"
+		if b != nil {
+			why = b.text
 		}
-	} else {
-		var b *budget
-		if res, b = out.offerBudgeted(m, s.store.Now()); res == offerHeld {
-			why := "a held message of the same sender"
-			if b != nil {
-				why = b.text
-			}
-			// senderKey: the agent name of a member's message is its text.
-			s.log.Debug("push held, the message stays pending", "session", ss.id, "agent", out.agent,
-				"sender", senderKey(m), "id", m.ID, "reason", why)
-			return
-		}
+		// senderKey: the agent name of a member's message is its text.
+		s.log.Debug("push held, the message stays pending", "session", ss.id, "agent", out.agent,
+			"sender", senderKey(m), "id", m.ID, "reason", why)
+		return
 	}
 	if res == offerFull {
 		s.log.Warn("push queue full, the session is behind", "session", ss.id, "agent", out.agent, "id", m.ID)
@@ -517,15 +466,5 @@ func (s *Server) drain(ctx context.Context, ss *session, out *outbox) {
 			}
 		}
 		out.reoffer(s.store.Now)
-	}
-}
-
-// announce pushes the online message that store.RegisterTopics stored to
-// the live sessions of its recipients.
-func (s *Server) announce(online store.Sent) {
-	s.log.Debug("online stored", "agent", online.Message.Sender, "topic", online.Message.Topic,
-		"id", online.Message.ID, "recipients", len(online.Recipients))
-	for _, r := range online.Recipients {
-		s.pushTo(r, online.Message)
 	}
 }

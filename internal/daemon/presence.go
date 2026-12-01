@@ -17,7 +17,6 @@ import (
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/CappyT/agent-courier/internal/p2p"
-	"github.com/CappyT/agent-courier/internal/store"
 	"github.com/CappyT/agent-courier/internal/team"
 )
 
@@ -47,8 +46,8 @@ const (
 
 // SetPresence connects the server and the p2p side for remote presence:
 // the server lists the remote agents of p in agents and tells p when its
-// live agents change; p sends them to the members and stores the onlines of
-// remote agents through the server. Call it before Serve and Run.
+// live agents change; p sends them to the members. Call it before Serve and
+// Run.
 func (s *Server) SetPresence(p *P2P) {
 	s.presence = p
 	p.local = s
@@ -77,22 +76,6 @@ func (s *Server) liveAgents() map[string][]string {
 	return live
 }
 
-// remoteOnline stores the online of the remote agent sender on topic, from
-// the member whose peer id is origin, and pushes it to the live recipients,
-// through the single push path and its cap per member.
-func (s *Server) remoteOnline(ctx context.Context, topic, sender, origin string) {
-	sent, err := s.store.RemoteOnline(ctx, topic, sender, origin)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.log.Error("store a remote online", "topic", topic, "err", err)
-		}
-		return
-	}
-	for _, r := range sent.Recipients {
-		s.pushTo(r, sent.Message)
-	}
-}
-
 // remoteAgents lists the live remote agents on topic, sorted.
 func (s *Server) remoteAgents(topic string) []string {
 	if s.presence == nil {
@@ -107,9 +90,6 @@ type remotePeer struct {
 	agents map[p2p.PresenceEntry]bool
 	// expires is when agents goes stale without a new frame.
 	expires time.Time
-	// onlines are when the daemon last stored the online of an agent, so it
-	// stores at most one per agent and topic in store.OnlineEvery.
-	onlines map[p2p.PresenceEntry]time.Time
 	// tokens and last are the token bucket of presence frames, on the wall
 	// clock. pending is the latest frame over the budget, which a timer
 	// applies when a token is back, because the sender sends only changes.
@@ -134,26 +114,23 @@ func (rt *remoteTable) attach(ps *presenceSender) {
 	rt.ps = ps
 }
 
-// set replaces the presence of id with agents until expires, and returns
-// the sender of the node and the agents whose online is due: new since the
-// last frame, without an online in store.OnlineEvery, and within
-// remoteOnlineBudget for id. It ignores the frame when no node runs or id is
-// not connected, so a frame that a closing stream delivered does not
-// outlive the connection. Over the frame budget at wall, it keeps agents as
-// the pending frame and returns how long to wait before setting it, once
-// per wait.
-func (rt *remoteTable) set(id libp2ppeer.ID, agents map[p2p.PresenceEntry]bool, now, expires, wall time.Time) (ps *presenceSender, due []p2p.PresenceEntry, wait time.Duration) {
+// set replaces the presence of id with agents until expires. It ignores the
+// frame when no node runs or id is not connected, so a frame that a closing
+// stream delivered does not outlive the connection. Over the frame budget
+// at wall, it keeps agents as the pending frame and returns how long to
+// wait before setting it, once per wait.
+func (rt *remoteTable) set(id libp2ppeer.ID, agents map[p2p.PresenceEntry]bool, expires, wall time.Time) (wait time.Duration) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.ps == nil || rt.ps.ctx.Err() != nil || !rt.ps.alive(id) {
-		return nil, nil, 0
+		return 0
 	}
 	if rt.peers == nil {
 		rt.peers = map[libp2ppeer.ID]*remotePeer{}
 	}
 	rp := rt.peers[id]
 	if rp == nil {
-		rp = &remotePeer{onlines: map[p2p.PresenceEntry]time.Time{}, tokens: presenceFrameBurst, last: wall}
+		rp = &remotePeer{tokens: presenceFrameBurst, last: wall}
 		rt.peers[id] = rp
 	}
 	rp.tokens = min(presenceFrameBurst, rp.tokens+wall.Sub(rp.last).Seconds()*presenceFrameRate)
@@ -162,31 +139,14 @@ func (rt *remoteTable) set(id libp2ppeer.ID, agents map[p2p.PresenceEntry]bool, 
 		waiting := rp.pending != nil
 		rp.pending = agents
 		if waiting {
-			return nil, nil, 0
+			return 0
 		}
-		return nil, nil, time.Duration((1 - rp.tokens) / presenceFrameRate * float64(time.Second))
+		return time.Duration((1 - rp.tokens) / presenceFrameRate * float64(time.Second))
 	}
 	rp.tokens--
 	rp.pending = nil
-	before := rp.agents
-	if !now.Before(rp.expires) {
-		before = nil
-	}
-	// An online time lives store.OnlineEvery, the window of
-	// remoteOnlineBudget: len(rp.onlines) counts the onlines of the window.
-	maps.DeleteFunc(rp.onlines, func(_ p2p.PresenceEntry, at time.Time) bool { return now.Sub(at) >= store.OnlineEvery })
-	for _, e := range slices.SortedFunc(maps.Keys(agents), comparePresence) {
-		if before[e] {
-			continue
-		}
-		if _, ok := rp.onlines[e]; ok || len(rp.onlines) >= remoteOnlineBudget.limit {
-			continue
-		}
-		rp.onlines[e] = now
-		due = append(due, e)
-	}
 	rp.agents, rp.expires = agents, expires
-	return rt.ps, due, 0
+	return 0
 }
 
 // takePending returns and forgets the pending frame of id.
@@ -202,8 +162,8 @@ func (rt *remoteTable) takePending(id libp2ppeer.ID) map[p2p.PresenceEntry]bool 
 	return agents
 }
 
-// drop forgets the agents and the pending frame of id, and keeps its online
-// times.
+// drop forgets the agents and the pending frame of id. Its frame budget
+// stays until prune forgets the peer.
 func (rt *remoteTable) drop(id libp2ppeer.ID) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -212,8 +172,8 @@ func (rt *remoteTable) drop(id libp2ppeer.ID) {
 	}
 }
 
-// prune forgets the stale agents, the old online times, and the peers left
-// with neither or outside the member set.
+// prune forgets the stale agents, and the peers left with no agent and no
+// pending frame, or outside the member set.
 func (rt *remoteTable) prune(now time.Time, isMember func(libp2ppeer.ID) bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -221,8 +181,7 @@ func (rt *remoteTable) prune(now time.Time, isMember func(libp2ppeer.ID) bool) {
 		if !now.Before(rp.expires) {
 			rp.agents = nil
 		}
-		maps.DeleteFunc(rp.onlines, func(_ p2p.PresenceEntry, at time.Time) bool { return now.Sub(at) >= store.OnlineEvery })
-		return !isMember(id) || len(rp.agents) == 0 && len(rp.onlines) == 0 && rp.pending == nil
+		return !isMember(id) || len(rp.agents) == 0 && rp.pending == nil
 	})
 }
 
@@ -237,15 +196,11 @@ func (rt *remoteTable) clear() {
 	}
 }
 
-func comparePresence(a, b p2p.PresenceEntry) int {
-	return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Agent, b.Agent))
-}
-
 // receivePresence takes the presence frame of the member from. It checks the
 // frame again, and keeps an entry only when from is a member of the team
 // that owns its topic, at most presencePerTopic per topic: it ignores the
-// topics of other teams and the topics of no team. Then it stores the online
-// of each new agent. No peer text reaches the log.
+// topics of other teams and the topics of no team. It stores and pushes no
+// message: agents lists the presence. No peer text reaches the log.
 func (p *P2P) receivePresence(ctx context.Context, from libp2ppeer.ID, f p2p.PresenceFrame) error {
 	if err := f.Validate(); err != nil {
 		return err
@@ -269,26 +224,16 @@ func (p *P2P) receivePresence(ctx context.Context, from libp2ppeer.ID, f p2p.Pre
 	return nil
 }
 
-// setPresence sets the presence of the member id to agents, and stores the
-// online of each new agent. Over the frame budget of id, a timer sets the
-// latest frame later.
+// setPresence sets the presence of the member id to agents. Over the frame
+// budget of id, a timer sets the latest frame later.
 func (p *P2P) setPresence(id libp2ppeer.ID, agents map[p2p.PresenceEntry]bool) {
-	now := p.store.Now()
-	ps, due, wait := p.remote.set(id, agents, now, now.Add(cmp.Or(p.presenceTTL, presenceTTL)), time.Now())
+	wait := p.remote.set(id, agents, p.store.Now().Add(cmp.Or(p.presenceTTL, presenceTTL)), time.Now())
 	if wait > 0 {
 		time.AfterFunc(wait, func() {
 			if pending := p.remote.takePending(id); pending != nil {
 				p.setPresence(id, pending)
 			}
 		})
-	}
-	if ps == nil || p.local == nil {
-		return
-	}
-	for _, e := range due {
-		if sender, ok := p.remoteSender(id, e); ok {
-			p.local.remoteOnline(ps.ctx, e.Topic, sender, id.String())
-		}
 	}
 }
 

@@ -24,8 +24,6 @@ const (
 	KindAsk     Kind = "ask"
 	KindReply   Kind = "reply"
 	KindNote    Kind = "note"
-	// KindOnline comes only from the daemon, when an agent registers.
-	KindOnline Kind = "online"
 	// KindBudget comes only from the daemon, in the notice that a sender
 	// passed a push budget of a session. No message has it.
 	KindBudget Kind = "budget"
@@ -140,15 +138,7 @@ func ParseFields(data []byte) (Fields, error) {
 	return in.Fields, in.Validate()
 }
 
-// Validate checks the fields an agent sends. An agent cannot send online.
-func (f Fields) Validate() error {
-	if f.Kind == KindOnline {
-		return errors.New("kind online comes only from the daemon")
-	}
-	return f.validate()
-}
-
-// Validate checks a message from any source, including online from the daemon.
+// Validate checks a message from any source.
 func (m Message) Validate() error {
 	if m.ID == (ID{}) {
 		return errors.New("id is missing")
@@ -171,20 +161,18 @@ func (m Message) Validate() error {
 	if m.Created.IsZero() {
 		return errors.New("creation time is missing")
 	}
-	if m.Kind == KindOnline && m.To != "" {
-		return errors.New("online has no recipient")
-	}
 	if m.To == m.Sender {
 		return errors.New("a message cannot go to its sender")
 	}
-	return m.validate()
+	return m.Fields.Validate()
 }
 
-func (f Fields) validate() error {
+// Validate checks the fields an agent sends.
+func (f Fields) Validate() error {
 	if err := CheckTopic(f.Topic); err != nil {
 		return err
 	}
-	if f.Kind != KindOnline && !slices.Contains(Kinds, f.Kind) {
+	if !slices.Contains(Kinds, f.Kind) {
 		return errKind
 	}
 	if (f.Kind == KindReply) != (f.Re != ID{}) {

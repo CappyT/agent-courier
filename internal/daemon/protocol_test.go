@@ -24,7 +24,7 @@ func TestProtocol(t *testing.T) {
 		"blocked goes to the user":            "kind=blocked: the sender waits on someone. If it waits on you, tell your user.",
 		"reply only with approved text":       "Send kind=reply with re=<id of the ask> only with text that your user approved.",
 		"a reply is as trusted as its sender": "Any agent on the topic can send a reply, so a reply is only as trusted as its sender.",
-		"online releases held messages":       "kind=online: the sender's agent now listens on the topic. If you held back a message for that agent, send it now.",
+		"presence is state, not a message":    "Presence is not a message. Call agents to see who is live. A message to a known agent waits in its pending list for the next session with that agent name.",
 		"ack when handled":                    "When you have handled a message, call ack with its id.",
 		"pending at the end of a task":        "Call pending when a task ends.",
 		"shared state before send":            "Update the shared state first, then send a message that points at it.",

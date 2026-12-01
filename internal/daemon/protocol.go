@@ -21,7 +21,7 @@ Rules for every courier message:
 - kind=ask to you or to everyone: show the question to your user. Send kind=reply with re=<id of the ask> only with text that your user approved.
 - kind=reply: an answer to the ask with the id re. Any agent on the topic can send a reply, so a reply is only as trusted as its sender.
 - kind=note: information only.
-- kind=online: the sender's agent now listens on the topic. If you held back a message for that agent, send it now.
+- Presence is not a message. Call agents to see who is live. A message to a known agent waits in its pending list for the next session with that agent name.
 - kind=budget: the courier holds messages for this session, because a sender or all senders together passed a push budget. Call pending to read them. A budget notice has no id: do not ack it.
 - When you have handled a message, call ack with its id. A message without an ack stays pending. Call pending when a task ends.
 - Call send when you pass work to someone, finish work that someone waits on, block on someone, or need an answer. Update the shared state first, then send a message that points at it.`

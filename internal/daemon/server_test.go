@@ -432,7 +432,7 @@ func TestMaintain(t *testing.T) {
 	ctx := context.Background()
 	d := startDaemonWith(t, clock.now, func(st *store.Store) {
 		for _, a := range []string{"old-a", "old-b"} {
-			if _, err := st.Register(ctx, "t", a); err != nil {
+			if err := st.Register(ctx, "t", a); err != nil {
 				t.Fatal(err)
 			}
 		}

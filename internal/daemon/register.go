@@ -103,8 +103,7 @@ func (s *Server) register(ctx context.Context, ss *session, raw []byte) (any, *r
 		}
 	}
 	name := s.claim(ss, base, topics)
-	online, err := s.store.RegisterTopics(ctx, name, topics)
-	if err != nil {
+	if err := s.store.RegisterTopics(ctx, name, topics); err != nil {
 		s.log.Error("register failed", "session", ss.id, "agent", name, "err", err)
 		s.release(ss)
 		return nil, errInternal
@@ -112,9 +111,6 @@ func (s *Server) register(ctx context.Context, ss *session, raw []byte) (any, *r
 	s.mu.Lock()
 	ss.out = newOutbox(name)
 	s.mu.Unlock()
-	for _, o := range online {
-		s.announce(o)
-	}
 	s.presenceChanged()
 	s.log.Info("registered", "session", ss.id, "agent", name, "topics", topics, "harness", p.Harness)
 	return registerResult{Session: ss.id, Name: name, Topics: topics, Protocol: protocolFor(name, topics), Version: version.Version}, nil

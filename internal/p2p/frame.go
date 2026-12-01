@@ -64,8 +64,8 @@ type MessageFrame struct {
 	message.Fields `json:",embed"`
 }
 
-// Validate refuses kind online, because onlines travel in presence frames,
-// and a recipient on a third machine: To names an agent of the receiver.
+// Validate refuses a recipient on a third machine: To names an agent of the
+// receiver.
 func (f MessageFrame) Validate() error {
 	if f.ID == (message.ID{}) {
 		return errors.New("id is missing")

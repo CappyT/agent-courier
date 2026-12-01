@@ -45,13 +45,11 @@ func setup(t *testing.T) (*Store, *clock) {
 	return s, c
 }
 
-func register(t *testing.T, s *Store, topic, agent string) *Sent {
+func register(t *testing.T, s *Store, topic, agent string) {
 	t.Helper()
-	online, err := s.Register(t.Context(), topic, agent)
-	if err != nil {
+	if err := s.Register(t.Context(), topic, agent); err != nil {
 		t.Fatal(err)
 	}
-	return online
 }
 
 func msg(c *clock, sender string, kind message.Kind, to, summary string) message.Message {
@@ -81,27 +79,12 @@ func pending(t *testing.T, s *Store, agent string) []Pending {
 	return ps
 }
 
-// summaries returns the summaries pending for agent in order, without the
-// online messages that registrations send.
+// summaries returns the summaries pending for agent in order.
 func summaries(t *testing.T, s *Store, agent string) []string {
 	t.Helper()
 	var out []string
 	for _, p := range pending(t, s, agent) {
-		if p.Kind != message.KindOnline {
-			out = append(out, p.Summary)
-		}
-	}
-	return out
-}
-
-// onlines returns the senders of the online messages pending for agent.
-func onlines(t *testing.T, s *Store, agent string) []string {
-	t.Helper()
-	var out []string
-	for _, p := range pending(t, s, agent) {
-		if p.Kind == message.KindOnline {
-			out = append(out, p.Sender)
-		}
+		out = append(out, p.Summary)
 	}
 	return out
 }
@@ -137,7 +120,7 @@ func TestSendListAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ps) != 1 || total != 3 {
+	if len(ps) != 1 || total != 2 {
 		t.Fatalf("limit 1: listed %d, total %d", len(ps), total)
 	}
 	got := ps[0]
@@ -241,8 +224,8 @@ func TestPendingOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(ps) != total || total != 4 {
-			t.Fatalf("limit %d: listed %d, total %d, want all 4 with the online of c", limit, len(ps), total)
+		if len(ps) != total || total != 3 {
+			t.Fatalf("limit %d: listed %d, total %d, want all 3", limit, len(ps), total)
 		}
 	}
 }
@@ -288,43 +271,26 @@ func TestMarkPushed(t *testing.T) {
 	}
 }
 
-// TestRegisterOnline covers the scenarios of "Presence" that the store
-// decides: one online per hour per agent and topic, stored with the
-// registration.
-func TestRegisterOnline(t *testing.T) {
+// TestRegisterStoresNoMessage covers the scenarios "Agent comes online" and
+// "Quick restart" of "Presence": a registration records the agent and
+// stores no message.
+func TestRegisterStoresNoMessage(t *testing.T) {
 	s, c := setup(t)
 	ctx := t.Context()
 	t0 := c.t
-	online := register(t, s, topic, "e")
-	if online == nil {
-		t.Fatal("first registration sends no online")
+	for _, after := range []time.Duration{0, 10 * time.Minute, time.Hour, 25 * time.Hour} {
+		c.t = t0.Add(after)
+		register(t, s, topic, "e")
+		register(t, s, "other", "e")
 	}
-	want(t, online.Recipients, "a", "b", "c")
-	if m := online.Message; m.Kind != message.KindOnline || m.Sender != "e" || m.Topic != topic || m.To != "" {
-		t.Fatalf("online %+v", m)
+	for _, a := range []string{"a", "b", "c", "e"} {
+		want(t, summaries(t, s, a))
 	}
-	want(t, onlines(t, s, "a"), "b", "c", "e")
-
-	c.t = t0.Add(10 * time.Minute)
-	if register(t, s, topic, "e") != nil {
-		t.Fatal("registration after 10 minutes sends an online")
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d messages after the registrations, %v", n, err)
 	}
 	agents, err := s.Agents(ctx, topic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e := agents[3]; e.Name != "e" || !e.Registered.Equal(c.t) || !e.Online.Equal(t0) {
-		t.Fatalf("quick registration does not refresh the registration time: %+v", e)
-	}
-	if register(t, s, "other", "e") == nil {
-		t.Fatal("first registration on another topic sends no online")
-	}
-
-	c.t = t0.Add(time.Hour)
-	if register(t, s, topic, "e") == nil {
-		t.Fatal("registration an hour after the last online sends no online")
-	}
-	agents, err = s.Agents(ctx, topic)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,11 +299,11 @@ func TestRegisterOnline(t *testing.T) {
 		names = append(names, a.Name)
 	}
 	want(t, names, "a", "b", "c", "e")
-	if e := agents[3]; !e.Registered.Equal(c.t) || !e.Online.Equal(c.t) || e.Topic != topic || e.Registered.Location() != time.UTC {
+	if e := agents[3]; !e.Registered.Equal(c.t) || e.Topic != topic || e.Registered.Location() != time.UTC {
 		t.Fatalf("agent %+v", e)
 	}
 	for _, bad := range [][2]string{{"../etc", "e"}, {topic, message.Everyone}, {topic, "E"}} {
-		if _, err := s.Register(ctx, bad[0], bad[1]); err == nil || !strings.Contains(err.Error(), "must match") {
+		if err := s.Register(ctx, bad[0], bad[1]); err == nil || !strings.Contains(err.Error(), "must match") {
 			t.Errorf("register %q: %v", bad, err)
 		}
 	}
@@ -350,7 +316,7 @@ func TestRegisterTopicsIsAtomic(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RegisterTopics(ctx, "e", []string{topic, "second"}); err == nil {
+	if err := s.RegisterTopics(ctx, "e", []string{topic, "second"}); err == nil {
 		t.Fatal("RegisterTopics succeeded over the injected failure")
 	}
 	agents, err := s.Agents(ctx, topic)
@@ -360,55 +326,82 @@ func TestRegisterTopicsIsAtomic(t *testing.T) {
 	if len(agents) != 3 {
 		t.Errorf("agents on %s after the failure: %+v, want a, b and c", topic, agents)
 	}
-	want(t, onlines(t, s, "a"), "b", "c")
 
 	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER fail`); err != nil {
 		t.Fatal(err)
 	}
-	sent, err := s.RegisterTopics(ctx, "e", []string{topic, "second"})
-	if err != nil {
+	if err := s.RegisterTopics(ctx, "e", []string{topic, "second"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(sent) != 2 || sent[0].Message.Topic != topic || sent[1].Message.Topic != "second" {
-		t.Fatalf("onlines %+v, want one per topic in order", sent)
+	for _, tp := range []string{topic, "second"} {
+		if agents, err := s.Agents(ctx, tp); err != nil || !slices.ContainsFunc(agents, func(a Agent) bool { return a.Name == "e" }) {
+			t.Errorf("agents on %s: %+v, %v, want e", tp, agents, err)
+		}
 	}
-	want(t, sent[0].Recipients, "a", "b", "c")
-	if _, err := s.RegisterTopics(ctx, "e", []string{topic, "../etc"}); err == nil || !strings.Contains(err.Error(), "must match") {
+	if err := s.RegisterTopics(ctx, "e", []string{topic, "../etc"}); err == nil || !strings.Contains(err.Error(), "must match") {
 		t.Errorf("RegisterTopics with an invalid topic: %v", err)
 	}
 }
 
-// TestOnlineReplacesOnline covers the scenario "Online not acknowledged" of
-// "Presence".
-func TestOnlineReplacesOnline(t *testing.T) {
-	s, c := setup(t)
-	var last *Sent
-	for range 25 {
-		c.t = c.t.Add(time.Hour)
-		if online := register(t, s, topic, "b"); online != nil {
-			last = online
-		}
-	}
-	want(t, onlines(t, s, "a"), "c", "b")
-	for _, p := range pending(t, s, "a") {
-		if p.Sender == "b" && p.ID != last.Message.ID {
-			t.Fatalf("a holds online %s, want the last one %s", p.ID, last.Message.ID)
-		}
-	}
-	// An acknowledged online stays acknowledged; the next one is pending again.
-	if err := s.Ack(t.Context(), "a", last.Message.ID); err != nil {
+// TestOpenDropsOnline covers the scenario "Online not acknowledged" of
+// "Presence": a store of release 0.5.1, with the column online and a pending
+// online message, opens without both, and opens again.
+func TestOpenDropsOnline(t *testing.T) {
+	c := newClock()
+	path := filepath.Join(t.TempDir(), "courier.db")
+	old, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)")
+	if err != nil {
 		t.Fatal(err)
 	}
-	c.t = c.t.Add(time.Hour)
-	register(t, s, topic, "b")
-	want(t, onlines(t, s, "a"), "c", "b")
+	now := c.t.UnixMilli()
+	note, online := message.NewID(c.t), message.NewID(c.t.Add(time.Second))
+	if _, err := old.ExecContext(t.Context(), `
+		CREATE TABLE messages (id TEXT PRIMARY KEY, topic TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+			kind TEXT NOT NULL, summary TEXT NOT NULL, issue INTEGER NOT NULL, link TEXT NOT NULL, re TEXT NOT NULL,
+			created INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT '') STRICT;
+		CREATE TABLE deliveries (message_id TEXT NOT NULL REFERENCES messages (id) ON DELETE CASCADE, agent TEXT NOT NULL,
+			session TEXT NOT NULL DEFAULT '', acked INTEGER, PRIMARY KEY (agent, message_id)) STRICT, WITHOUT ROWID;
+		CREATE TABLE agents (topic TEXT NOT NULL, name TEXT NOT NULL, registered INTEGER NOT NULL, online INTEGER NOT NULL,
+			PRIMARY KEY (topic, name)) STRICT, WITHOUT ROWID;
+		INSERT INTO agents VALUES (?1, 'a', ?2, ?2), (?1, 'b', ?2, ?2);
+		INSERT INTO messages VALUES (?3, ?1, 'b', '', 'note', 'kept', 0, '', '', ?2, ''),
+			(?4, ?1, 'b', '', 'online', 'b is online', 0, '', '', ?2, '');
+		INSERT INTO deliveries (message_id, agent) VALUES (?3, 'a'), (?4, 'a');`,
+		topic, now, note.String(), online.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		s, err := Open(path, c.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want(t, summaries(t, s, "a"), "kept")
+		var messages, deliveries, columns int
+		if err := s.db.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM deliveries),
+			(SELECT count(*) FROM pragma_table_info('agents') WHERE name = 'online')`).Scan(&messages, &deliveries, &columns); err != nil {
+			t.Fatal(err)
+		}
+		if messages != 1 || deliveries != 1 || columns != 0 {
+			t.Fatalf("%d messages, %d deliveries, %d online columns, want 1, 1 and 0", messages, deliveries, columns)
+		}
+		register(t, s, topic, "a")
+		if agents, err := s.Agents(t.Context(), topic); err != nil || len(agents) != 2 {
+			t.Fatalf("agents %+v, %v", agents, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestPendingCaps covers the scenarios of "Pending caps".
 func TestPendingCaps(t *testing.T) {
 	s, c := setup(t)
 	ctx := t.Context()
-	// b already holds the online of c: it must not count.
 	for i := range MaxPendingFromSender {
 		send(t, s, msg(c, "c", message.KindNote, "b", "n"+strconv.Itoa(i)))
 	}
@@ -429,9 +422,8 @@ func TestPendingCaps(t *testing.T) {
 		t.Fatalf("b holds %d messages from c", n)
 	}
 
-	// Onlines pass a full queue and do not fill it.
-	c.t = c.t.Add(time.Hour)
-	want(t, register(t, s, topic, "c").Recipients, "a", "b")
+	// A registration does not fill a queue.
+	register(t, s, topic, "c")
 	if err := s.Ack(ctx, "b", pending(t, s, "b")[0].ID); err != nil {
 		t.Fatal(err)
 	}
@@ -551,17 +543,10 @@ func TestTouchKeepsLiveAgents(t *testing.T) {
 	if _, err := s.Send(ctx, msg(c, "a", message.KindHandoff, "b", "x")); !errors.Is(err, ErrUnknownRecipient) {
 		t.Fatalf("send to b, idle for 31 days: %v", err)
 	}
-	// Touch sends no online, and a later registration still does.
-	want(t, onlines(t, s, "long"))
-	if register(t, s, topic, "long") == nil {
-		t.Fatal("registration 31 days after the last online sends none: Touch moved the online time")
-	}
 	if err := s.Touch(ctx, topic, "new"); err != nil {
 		t.Fatal(err)
 	}
-	if register(t, s, topic, "new") == nil {
-		t.Fatal("registration after Touch of a new agent sends no online")
-	}
+	want(t, send(t, s, msg(c, "a", message.KindNote, "new", "known by a touch")).Recipients, "new")
 	if err := s.Touch(ctx, "../etc", "a"); err == nil {
 		t.Fatal("touched an invalid topic")
 	}
@@ -596,7 +581,7 @@ func TestPendingSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 2 || ps[0].ID != m.ID {
+	if total != 1 || ps[0].ID != m.ID {
 		t.Fatalf("after reopen: total %d, %+v", total, ps)
 	}
 	if got := ps[0]; got.Sender != m.Sender || got.Fields != m.Fields || !got.Created.Equal(m.Created) {
@@ -648,7 +633,7 @@ func TestWritesWaitForTheLock(t *testing.T) {
 		if _, err := conn.ExecContext(t.Context(), `BEGIN IMMEDIATE`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := conn.ExecContext(t.Context(), `INSERT INTO agents (topic, name, registered, online) VALUES ('held', ?, 1, 1)`, name); err != nil {
+		if _, err := conn.ExecContext(t.Context(), `INSERT INTO agents (topic, name, registered) VALUES ('held', ?, 1)`, name); err != nil {
 			t.Fatal(err)
 		}
 		go func() {
@@ -661,7 +646,7 @@ func TestWritesWaitForTheLock(t *testing.T) {
 	hold("x")
 	start := time.Now()
 	c.t = c.t.Add(time.Hour)
-	if _, err := s.Register(t.Context(), topic, "a"); err != nil {
+	if err := s.Register(t.Context(), topic, "a"); err != nil {
 		t.Fatalf("register under a held lock: %v", err)
 	}
 	if d := time.Since(start); d < 900*time.Millisecond {

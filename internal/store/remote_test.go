@@ -133,10 +133,8 @@ func TestReceiveRules(t *testing.T) {
 			t.Errorf("%s: stored", bad.Summary)
 		}
 	}
-	for _, p := range pending(t, s, "a") {
-		if p.Kind != message.KindOnline {
-			t.Fatalf("a refused message is pending: %+v", p)
-		}
+	if ps := pending(t, s, "a"); len(ps) != 0 {
+		t.Fatalf("a refused message is pending: %+v", ps)
 	}
 	ok := remoteMsg(c, "peerb", "bob/claude", "a", "ok")
 	if _, err := s.Receive(ctx, ok); err != nil {

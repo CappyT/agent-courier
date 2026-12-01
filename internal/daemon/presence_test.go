@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
@@ -165,9 +166,9 @@ func memberLeaves(t *testing.T, m *machine, name string, id libp2ppeer.ID) {
 
 // Scenario "Member comes online": Bob's daemon connects to A with an
 // OpenCode session open on a shared topic, and agents on A lists
-// bob/opencode-agent-courier as online. A's session gets its online through
-// the push path. The presence follows the session, and ends when the
-// connection does. No agent name of Bob's machine reaches A's log.
+// bob/opencode-agent-courier as live. A's session gets no push and no
+// pending message for it. The presence follows the session, and ends when
+// the connection does. No agent name of Bob's machine reaches A's log.
 func TestRemotePresence(t *testing.T) {
 	aKey, _ := newKey(t)
 	bKey, _ := newKey(t)
@@ -192,22 +193,14 @@ func TestRemotePresence(t *testing.T) {
 	if !strings.Contains(res.Text, "t bob/opencode-agent-courier live") {
 		t.Errorf("agents text %q does not show Bob's agent as live", res.Text)
 	}
-	got := alice.deliver()
-	if got.Attrs["kind"] != "online" || got.Attrs["sender"] != "bob/opencode-agent-courier" || got.Attrs["topic"] != "t" {
-		t.Fatalf("deliver %v, want the online of bob/opencode-agent-courier on t", got.Attrs)
-	}
-	a.wantDeliver(t, got, "claude-agent-courier", got.Attrs["id"])
-	if !strings.HasPrefix(got.Text, "bob/opencode-agent-courier -> everyone: online on t") {
-		t.Errorf("online text %q", got.Text)
-	}
-
 	bob.leave()
 	eventually(t, "A to drop the agent of the closed session", func() bool { return !listed(listAgents(alice), remote) })
 	bob = b.join(t, "opencode-agent-courier", "t")
 	eventually(t, "A to list Bob's agent again", func() bool { return listed(listAgents(alice), remote) })
-	// One online per agent and topic in store.OnlineEvery, as for a local
-	// agent.
 	alice.noDeliver()
+	if res := alice.pending(); res.Total != 0 {
+		t.Errorf("alice holds %d messages after Bob's presence, want none:\n%s", res.Total, res.Text)
+	}
 
 	b.p.stop()
 	eventually(t, "A to drop Bob's presence with the connection", func() bool { return !listed(listAgents(alice), remote) })
@@ -274,11 +267,10 @@ func TestPresenceAccessRule(t *testing.T) {
 		want("local")
 		kept(bob, p2p.PresenceEntry{Topic: "t", Agent: "a"})
 	})
-	t.Run("onlines of the kept entries only", func(t *testing.T) {
-		w.onlines("carol/y", "bob/a")
+	t.Run("presence stores and pushes no message", func(t *testing.T) {
 		w.noDeliver()
-		if res := w.pending(); res.Total != 2 {
-			t.Errorf("watcher holds %d messages, want the 2 onlines:\n%s", res.Total, res.Text)
+		if res := w.pending(); res.Total != 0 {
+			t.Errorf("watcher holds %d messages, want none:\n%s", res.Total, res.Text)
 		}
 	})
 	t.Run("agents lists local agents first and remote ones within their caps", func(t *testing.T) {
@@ -302,7 +294,7 @@ func TestPresenceAccessRule(t *testing.T) {
 			t.Errorf("agents counts %d, want %d", res.Total, wantTotal)
 		}
 		for i := range maxAgents {
-			if _, err := a.store.RegisterTopics(t.Context(), fmt.Sprintf("local-%03d", i), []string{"o"}); err != nil {
+			if err := a.store.RegisterTopics(t.Context(), fmt.Sprintf("local-%03d", i), []string{"o"}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -332,8 +324,8 @@ func TestPresenceAccessRule(t *testing.T) {
 		a.p.remote.prune(a.store.Now(), a.p.IsMember)
 		a.p.remote.mu.Lock()
 		defer a.p.remote.mu.Unlock()
-		if rp := a.p.remote.peers[carol]; rp == nil || len(rp.agents) != 0 {
-			t.Errorf("prune left carol's expired agents, or dropped her online times: %+v", rp)
+		if rp, ok := a.p.remote.peers[carol]; ok {
+			t.Errorf("prune kept carol's expired presence: %+v", rp)
 		}
 		if _, ok := a.p.remote.peers[bob]; ok {
 			t.Error("prune kept a peer outside the member set")
@@ -341,51 +333,8 @@ func TestPresenceAccessRule(t *testing.T) {
 	})
 }
 
-// Remote onlines pass the single push path with a cap per member: a session
-// gets at most 30 onlines from one member in an hour, and the others stay
-// pending. Another member, and a local agent, have their own budget. The cap
-// counts by peer id: a new label for the same member does not pass it.
-func TestRemoteOnlineCapPerMember(t *testing.T) {
-	clock := &fakeClock{t: budgetT0}
-	d := startDaemonWith(t, clock.now, nil)
-	w := d.join(t, "watcher", "t")
-	ctx := t.Context()
-	var flood []string
-	for i := range remoteOnlineBudget.limit + 5 {
-		name := fmt.Sprintf("bob/agent-%02d", i)
-		flood = append(flood, name)
-		d.srv.remoteOnline(ctx, "t", name, "peerb")
-	}
-	d.srv.remoteOnline(ctx, "t", "bobby/renamed", "peerb")
-	d.srv.remoteOnline(ctx, "t", "carol/agent", "peerc")
-	w.onlines(flood[:remoteOnlineBudget.limit]...)
-	w.onlines("carol/agent")
-	d.join(t, "local", "t")
-	w.onlines("local")
-	w.noDeliver()
-	// One pending online per member and topic: the last of each.
-	if res := w.pending(); res.Total != 3 || !strings.Contains(res.Text, "bobby/renamed") || strings.Contains(res.Text, flood[0]) {
-		t.Errorf("watcher holds %d messages, want the last online of each member and the local one:\n%s", res.Total, res.Text)
-	}
-	ps, _, err := d.store.Pending(ctx, "watcher", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range ps {
-		if strings.Contains(p.Sender, "/") != (p.Origin != "") || p.Sender == "carol/agent" && p.Origin != "peerc" {
-			t.Errorf("online of %s has origin %q", p.Sender, p.Origin)
-		}
-	}
-
-	clock.set(budgetT0.Add(remoteOnlineBudget.window))
-	d.srv.remoteOnline(ctx, "t", "bob/later", "peerb")
-	w.onlines("bob/later")
-	w.noDeliver()
-}
-
-// The daemon creates at most remoteOnlineBudget.limit remote onlines per
-// member in an hour. It applies at most presenceFrameBurst frames of a
-// member at once, and the latest frame of a burst later. A frame that
+// The daemon applies at most presenceFrameBurst frames of a member at once,
+// and the latest frame of a burst later. A frame that
 // arrives after the member disconnected, or while the host stops, counts
 // for nothing.
 func TestPresenceFrameBudgetAndLiveness(t *testing.T) {
@@ -394,7 +343,6 @@ func TestPresenceFrameBudgetAndLiveness(t *testing.T) {
 	a := startMachine(t, nil, key, nil, func(set *team.Set, self string) {
 		newTeam(t, set, self, "courier", "alpha", []string{"t"}, memberEntry(t, "bob", bKey))
 	})
-	w := a.join(t, "watcher", "t")
 	up := feedWithoutConnection(a)
 	deliver := a.p.deliver(a.p.current().members)
 	send := func(agents ...string) {
@@ -409,30 +357,6 @@ func TestPresenceFrameBudgetAndLiveness(t *testing.T) {
 	}
 	listedNow := func() []string { return a.p.RemoteAgents("t") }
 
-	t.Run("onlines per member", func(t *testing.T) {
-		var first, second []string
-		for i := range remoteOnlineBudget.limit + 10 {
-			first = append(first, fmt.Sprintf("a-%02d", i))
-			second = append(second, fmt.Sprintf("b-%02d", i))
-		}
-		send(first...)
-		send(second...)
-		a.p.remote.mu.Lock()
-		created := len(a.p.remote.peers[bob].onlines)
-		a.p.remote.mu.Unlock()
-		if created != remoteOnlineBudget.limit {
-			t.Errorf("the daemon created %d onlines of bob, want %d", created, remoteOnlineBudget.limit)
-		}
-		var want []string
-		for _, ag := range first[:remoteOnlineBudget.limit] {
-			want = append(want, "bob/"+ag)
-		}
-		w.onlines(want...)
-		w.noDeliver()
-		if res := w.pending(); res.Total != 1 {
-			t.Errorf("watcher holds %d onlines of bob on t, want 1:\n%s", res.Total, res.Text)
-		}
-	})
 	t.Run("the latest frame of a burst", func(t *testing.T) {
 		last := fmt.Sprintf("burst-%02d", presenceFrameBurst+4)
 		for i := range presenceFrameBurst + 5 {
@@ -461,35 +385,6 @@ func TestPresenceFrameBudgetAndLiveness(t *testing.T) {
 			t.Errorf("a frame after the host stopped counted: %v", got)
 		}
 	})
-}
-
-// The store refuses a remote online whose sender does not have the form of
-// team.Members.Sender, without quoting it.
-func TestRemoteOnlineSenderForm(t *testing.T) {
-	st := openStore(t, nil)
-	if _, err := st.RegisterTopics(t.Context(), "watcher", []string{"t"}); err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range []string{"bob/agent", "bob~AbC123/agent"} {
-		if _, err := st.RemoteOnline(t.Context(), "t", s, "peerb"); err != nil {
-			t.Errorf("RemoteOnline(%q): %v", s, err)
-		}
-	}
-	for _, s := range []string{"zq", "/zq", "bob/", "Bob/zq", "bob/zq/x", "bob~abc/zq", "bob~/zq", "bob/<zq>"} {
-		_, err := st.RemoteOnline(t.Context(), "t", s, "peerb")
-		if err == nil {
-			t.Errorf("RemoteOnline(%q) stored", s)
-			continue
-		}
-		if strings.Contains(err.Error(), s) {
-			t.Errorf("the error %q quotes the sender", err)
-		}
-	}
-	for _, origin := range []string{"", "peer b"} {
-		if _, err := st.RemoteOnline(t.Context(), "t", "bob/agent", origin); err == nil {
-			t.Errorf("RemoteOnline with origin %q stored", origin)
-		}
-	}
 }
 
 // The presence frame of a machine with the most live agents holds as many
@@ -525,4 +420,8 @@ func TestPresenceFrameFits(t *testing.T) {
 	if dropped != 0 || !slices.Equal(small.Agents, []p2p.PresenceEntry{{Topic: topics[0], Agent: "a"}, {Topic: topics[0], Agent: "b"}}) {
 		t.Errorf("frame %v, dropped %d", small.Agents, dropped)
 	}
+}
+
+func comparePresence(a, b p2p.PresenceEntry) int {
+	return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Agent, b.Agent))
 }

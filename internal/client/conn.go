@@ -49,9 +49,7 @@ type Deliver struct {
 // while onDeliver is slow. The daemon bounds it: the push budgets allow at
 // most 30 broadcasts and 30 direct messages per session and hour, and two
 // budget notices per sender plus two per session in each budget window.
-// Onlines have no session budget: one per agent and topic per hour, so the
-// agents and topics of one user bound them. Each line has at most
-// daemon.MaxLine bytes.
+// Each line has at most daemon.MaxLine bytes.
 type Conn struct {
 	conn      net.Conn
 	onDeliver func(Deliver)

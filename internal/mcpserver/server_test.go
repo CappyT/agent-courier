@@ -90,9 +90,6 @@ func TestToolsAgainstDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := c.mustEvent()
-	for e.meta(t)["kind"] == "online" {
-		e = c.mustEvent()
-	}
 	want := map[string]string{"id": sent.ID, "topic": "proj", "sender": "opencode-proj", "kind": "handoff", "to": "claude-proj", "issue": "7"}
 	if got := e.meta(t); !maps.Equal(got, want) {
 		t.Errorf("meta %v, want %v", got, want)

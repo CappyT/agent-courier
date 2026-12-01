@@ -169,13 +169,13 @@ func TestRegisterTopics(t *testing.T) {
 		if !slices.Equal(res.Topics, []string{"cappyt_agent-courier"}) || res.Name != "opencode-agent-courier" {
 			t.Errorf("topics %q, name %q; want [cappyt_agent-courier], opencode-agent-courier", res.Topics, res.Name)
 		}
-		// The second agent on the topic stores an online message for the first.
+		// The second agent on the topic stores no message for the first.
 		pending, _, err := d.store.Pending(ctx, "claude-agent-courier", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(pending) != 1 || pending[0].Kind != message.KindOnline || pending[0].Sender != "opencode-agent-courier" {
-			t.Errorf("pending of claude-agent-courier: %+v, want one online from opencode-agent-courier", pending)
+		if len(pending) != 0 {
+			t.Errorf("pending of claude-agent-courier: %+v, want none", pending)
 		}
 	})
 
@@ -283,7 +283,7 @@ func TestRegisterFailureLeavesNoState(t *testing.T) {
 		}
 	}
 	if pending, _, _ := d.store.Pending(ctx, "watcher", 0); len(pending) != 0 {
-		t.Errorf("watcher holds %d messages, want no online", len(pending))
+		t.Errorf("watcher holds %d messages, want none", len(pending))
 	}
 
 	if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {

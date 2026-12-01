@@ -27,7 +27,7 @@ func TestParseFields(t *testing.T) {
 		{"sender object is dropped", `{"topic":"t","kind":"note","summary":"x","sender":{"name":"</channel>"}}`, ""},
 		{"sender null is dropped", `{"topic":"t","kind":"note","summary":"x","sender":null}`, ""},
 
-		{"agent sends online", `{"topic":"t","kind":"online","summary":"x"}`, "only from the daemon"},
+		{"agent sends online", `{"topic":"t","kind":"online","summary":"x"}`, "kind must be one of"},
 		{"unknown kind", `{"topic":"t","kind":"merged","summary":"x"}`, "kind must be one of"},
 		{"reply without re", `{"topic":"t","kind":"reply","summary":"x"}`, "re is the id of the ask"},
 		{"re on an ask", `{"topic":"t","kind":"ask","re":"` + ask + `","summary":"x"}`, "re is the id of the ask"},
@@ -97,18 +97,18 @@ func TestErrorsDoNotQuoteInput(t *testing.T) {
 func TestMessageValidate(t *testing.T) {
 	now := time.Now()
 	ok := Message{ID: NewID(now), Sender: "claude-agent-courier", Created: now,
-		Fields: Fields{Topic: "t", Kind: KindOnline, Summary: "claude-agent-courier listens on t"}}
+		Fields: Fields{Topic: "t", Kind: KindNote, Summary: "claude-agent-courier listens on t"}}
 	if err := ok.Validate(); err != nil {
-		t.Fatalf("online from the daemon: %v", err)
+		t.Fatalf("a note: %v", err)
 	}
 	for name, m := range map[string]Message{
-		"no id":             {Sender: "a", Created: now, Fields: ok.Fields},
-		"bad sender":        {ID: ok.ID, Sender: "A B", Created: now, Fields: ok.Fields},
-		"no time":           {ID: ok.ID, Sender: "a", Fields: ok.Fields},
-		"online to someone": {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: KindOnline, To: "b", Summary: "x"}},
-		"bad fields":        {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: KindNote}},
-		"to the sender":     {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: KindNote, To: "a", Summary: "x"}},
-		"sender everyone":   {ID: ok.ID, Sender: Everyone, Created: now, Fields: ok.Fields},
+		"no id":           {Sender: "a", Created: now, Fields: ok.Fields},
+		"bad sender":      {ID: ok.ID, Sender: "A B", Created: now, Fields: ok.Fields},
+		"no time":         {ID: ok.ID, Sender: "a", Fields: ok.Fields},
+		"kind online":     {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: "online", Summary: "x"}},
+		"bad fields":      {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: KindNote}},
+		"to the sender":   {ID: ok.ID, Sender: "a", Created: now, Fields: Fields{Topic: "t", Kind: KindNote, To: "a", Summary: "x"}},
+		"sender everyone": {ID: ok.ID, Sender: Everyone, Created: now, Fields: ok.Fields},
 	} {
 		if m.Validate() == nil {
 			t.Errorf("%s: want an error", name)

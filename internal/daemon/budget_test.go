@@ -176,7 +176,6 @@ func TestNotesDoNotBuryHandoff(t *testing.T) {
 	for _, n := range names {
 		senders[n] = d.join(t, n, "t1")
 	}
-	b.onlines(names...)
 	for _, n := range []string{"c", "d", "e"} {
 		wantPushes(b, sendN(senders[n], 10, msg("note", "")))
 	}
@@ -219,7 +218,6 @@ func TestDirectBudgets(t *testing.T) {
 		for _, n := range names {
 			ps = append(ps, d.join(t, n, "t1"))
 		}
-		b.onlines(names...)
 		for _, p := range ps[:3] {
 			wantPushes(b, sendN(p, 10, msg("note", "b")))
 		}
@@ -242,17 +240,15 @@ func TestSenderDirectBudgetIgnoresBroadcasts(t *testing.T) {
 	b.noDeliver()
 }
 
-// Onlines pass no budget and use none.
-func TestOnlinesNotBudgeted(t *testing.T) {
+// Registrations push nothing and use no budget.
+func TestRegistrationsNotBudgeted(t *testing.T) {
 	d := startDaemon(t)
 	b := d.join(t, "b", "t1")
-	var names []string
 	var ys []*peer
 	for i := range broadcastBudget.limit + 5 {
-		names = append(names, "y"+strconv.Itoa(i))
-		ys = append(ys, d.join(t, names[i], "t1"))
+		ys = append(ys, d.join(t, "y"+strconv.Itoa(i), "t1"))
 	}
-	b.onlines(names...)
+	b.noDeliver()
 	wantPushes(b, sendN(ys[0], 10, msg("note", "")))
 	b.noDeliver()
 }
@@ -343,7 +339,7 @@ func newUnitSession(t *testing.T) *unitSession {
 	u := &unitSession{t: t, clock: &fakeClock{t: budgetT0}, tick: &manualTicker{}, conn: &fakeConn{}}
 	u.st = openStore(t, u.clock.now)
 	for _, n := range []string{"a", "b"} {
-		if _, err := u.st.RegisterTopics(context.Background(), n, []string{"t1"}); err != nil {
+		if err := u.st.RegisterTopics(context.Background(), n, []string{"t1"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -367,12 +363,13 @@ func (u *unitSession) send(to string) message.Message {
 	return sent.Message
 }
 
-// onlines pushes n onlines that no store row backs.
-func (u *unitSession) onlines(n int) {
+// fill queues n delivers that pass no budget and that no store row backs.
+func (u *unitSession) fill(n int) {
 	now := u.st.Now()
 	for i := range n {
-		u.srv.push(u.ss, u.ss.out, message.Message{ID: message.NewID(now), Sender: "o" + strconv.Itoa(i), Created: now,
-			Fields: message.Fields{Topic: "t1", Kind: message.KindOnline, Summary: "online"}})
+		m := message.Message{ID: message.NewID(now), Sender: "o" + strconv.Itoa(i), Created: now,
+			Fields: message.Fields{Topic: "t1", Kind: message.KindNote, Summary: "filler"}}
+		u.ss.out.offer(delivery{m.ID, deliverOf(m)})
 	}
 }
 
@@ -425,7 +422,7 @@ func TestHeldUntilWindowHasRoom(t *testing.T) {
 	for range senderBudget.limit + 1 {
 		held = u.send("")
 	}
-	u.onlines(pushQueue - senderBudget.limit - 1 + 1)
+	u.fill(pushQueue - senderBudget.limit - 1 + 1)
 	if !u.ss.out.behind {
 		t.Fatal("the queue did not fill")
 	}
@@ -447,7 +444,7 @@ func TestHeldUntilWindowHasRoom(t *testing.T) {
 // catch-up pushes it.
 func TestBudgetedPushAfterFullQueue(t *testing.T) {
 	u := newUnitSession(t)
-	u.onlines(pushQueue)
+	u.fill(pushQueue)
 	m := u.send("b")
 	if n := u.pushes(); n != 0 || len(u.ss.out.held) != 0 || !u.ss.out.behind {
 		t.Fatalf("after a full queue: %d pushes counted, %d held, behind %v", n, len(u.ss.out.held), u.ss.out.behind)
@@ -470,7 +467,7 @@ func TestOwedNotice(t *testing.T) {
 	for range senderBudget.limit {
 		u.send("")
 	}
-	u.onlines(pushQueue - senderBudget.limit)
+	u.fill(pushQueue - senderBudget.limit)
 	u.send("")
 	u.send("")
 	if n := len(u.ss.out.owed); n != 1 {
